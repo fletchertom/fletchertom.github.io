@@ -1,0 +1,521 @@
+---
+title: "Using Linear Probing to get a strong baseline (85%+)"
+author: "Tom Fletcher"
+date: "today"
+format:
+  html:
+    code-fold: true
+    toc: true
+---
+In this post, I'll walk through how I used linear probing to achieve **85% accuracy** on the 75,000-image Food-101 dataset in under 3 hours of training.
+
+We'll also cover how how to utilise a small data sample to accurately estimate the full training runtime.
+
+For the sake of this blog post, I have cherry picked the main cells from my notebook (i.e. have not shown pip install, imports etc.).
+
+::: {.callout-note}
+## TL;DR
+You can find the complete code/notebook here: [link to github]
+
+Results achieved
+
+  | Experiment | Training Data | Validation Data | Accuracy | Total Train Time |
+  | -----------|---------------|-----------------|----------|-------------------
+  | Quick Test | 2,000 images  | 500 images      | 77.00%   | ~4.5 minutes     |
+  | Full Run   | 75,750 images | 25,250 images   | 85.82%   | ~2 hours 57 mins |
+:::
+
+
+## Background
+First, let's touch on the two conceptual parts of a model like ViT-large: 
+
+##### 1) The feature extractor (backbone)
+This is the core of the pre-trained model. Its job is to look at an image and produce a meaningful list of numbers (a feature vector) that represent that image (by detailing concepts like textures, shapes, objects etc.). ViT-large can do this out of the box, thanks to its pre-training on the ImageNet-21k dataset.
+
+##### 2) The classification head
+This is a small, final layer in the model that takes the list of numbers provided by the feature extractor and makes a decision: what class of image are we looking at here? So, for example, say the feature extractor produces a feature vector that describes an image as being round, red, and doughy. The classification head's job is to learn that this specific combination of features gets a high score for the 'pizza class', and a low score for classes like 'sushi' or 'waffles', so it can then correctly classify the image as 'pizza'.
+
+##### Why linear probing?
+The original ViT-large model comes with a classification head, but it has been trained to identify the 21,843 classes in the ImageNet-21k dataset that it was trained on. Making this original head not very useful for my goal of classifying images of food.  
+
+This is where linear probing comes in. This technique involves two steps: 
+
+1. Swap the head: Remove the original head and replace it with a new one that outputs 101 classes - one for each category in the [food-101](https://huggingface.co/datasets/ethz/food101) dataset.
+2. Freeze the backbone: Stop the learned weights in the feature extractor from being updated during training. 
+
+As the backbone is frozen, only the new classification head is trained. This is done by showing it images of food and teaching it to map the feature vectors it receives to the correct food label.
+
+The primary reason for this approach is its efficiency. Since this technique involves only updating the weights of a tiny, final layer, instead of the entire multi-million parameter model, training is incredibly fast and requires less computational power (aka cheap!). 
+
+It's a great way to get a strong baseline and confirm whether a pre-trained model's knowledge is relevant for a given task, before committing to a full, more expensive fine-tuning process (spoiler: I'll cover that in a follow on post!).
+
+
+## Setup and Installation
+In this project, I am working with a [Modal notebook](https://modal.com/docs/guide/notebooks-modal), which provides a serverless environment with on-demand access to GPUs, like the Nvidia T4 used here.
+
+First I create some global variables to store the model, dataset, device etc. information. I also set the number of epochs, batch size and learning rate here.
+```python
+# --- Part 1: Configuration ---
+MODEL_NAME = "google/vit-large-patch16-224-in21k"
+DATASET_NAME = "food101"
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# --- Training parameters ---
+NUM_EPOCHS_LINEAR_PROBE = 3
+BATCH_SIZE = 32
+LEARNING_RATE_LINEAR_PROBE = 1e-3
+```
+A higher learning rate, like 1e-3, was chosen because I am training a new, randomly initialised classification head from scratch, so it needs to learn quickly. todo: dive deeper into correlation between higher learning rate and the need to learn quickly.
+
+When I come to fine-tune (in a follow on blog post), I'll be adjusting pre-trained weights, so a smaller learning rate, like 1e-5, would be better suited to avoid messing with the knowledge the model already has from its pre-training.
+
+## Data Preparation
+::: {.callout-tip}
+Use the 'Output' tab to see example output from cell execution
+:::
+This step loads the Food-101 dataset and creates both full and subset data loaders. We create a smaller 2,000-image subset for initial testing, which allows us to quickly validate our approach, before scaling to the full 75,750 images. 
+
+I also sense check the number of labels and ensure it matches the number of classes in the dataset (101).
+
+::: {.panel-tabset}
+#### Code
+```python
+# --- Part 2: Data preparation ---
+print("\n--- STEP 1: Prepare Data  ---")
+# Load the full dataset
+full_dataset = load_dataset(DATASET_NAME)
+train_dataset_full = full_dataset["train"]
+val_dataset_full = full_dataset["validation"]
+
+# Create a smaller subset for this notebook experiment
+train_subset = train_dataset_full.shuffle(seed=42).select(range(2000))
+val_subset = val_dataset_full.shuffle(seed=42).select(range(500))
+
+# Load the image processor
+processor = AutoImageProcessor.from_pretrained(MODEL_NAME, use_fast=True)
+
+# Create a collate function to apply the processor
+def collate_fn(examples):
+    """Custom function to batch process images and labels for the model.
+    Takes a list of examples and converts them into model-compatible format."""
+    images = [ex["image"].convert("RGB") for ex in examples]
+    labels = [ex["label"] for ex in examples]
+    # Convert PIL images to tensors and normalize for the model
+    inputs = processor(images=images, return_tensors="pt")
+    inputs["labels"] = torch.tensor(labels)
+    return inputs
+
+# Create DataLoaders using subsets of train and val
+train_subset_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, collate_fn=collate_fn, shuffle=True)
+val_subset_loader = DataLoader(val_subset, batch_size=BATCH_SIZE, collate_fn=collate_fn)
+
+train_loader = DataLoader(train_dataset_full, batch_size=BATCH_SIZE, collate_fn=collate_fn, shuffle=True)
+val_loader = DataLoader(val_dataset_full, batch_size=BATCH_SIZE, collate_fn=collate_fn)
+
+# Get the number of labels
+num_labels = len(train_subset.features["label"].names)
+print(f"Number of classes in dataset: {num_labels}")
+```
+
+#### Output
+```
+--- STEP 1: Prepare Data  ---
+README.md: 10.5k/? [00:00<00:00, 836kB/s]
+
+data/train-00000-of-00008.parquet: 100% 490M/490M [00:03<00:00, 201MB/s]
+data/train-00001-of-00008.parquet: 100% 464M/464M [00:03<00:00, 246MB/s]
+data/train-00002-of-00008.parquet: 100% 472M/472M [00:03<00:00, 284MB/s]
+data/train-00003-of-00008.parquet: 100% 464M/464M [00:03<00:00, 369MB/s]
+data/train-00004-of-00008.parquet: 100% 475M/475M [00:03<00:00, 291MB/s]
+data/train-00005-of-00008.parquet: 100% 470M/470M [00:03<00:00, 285MB/s]
+data/train-00006-of-00008.parquet: 100% 478M/478M [00:03<00:00, 354MB/s]
+data/train-00007-of-00008.parquet: 100% 486M/486M [00:03<00:00, 301MB/s]
+
+data/validation-00000-of-00003.parquet: 100% 423M/423M [00:03<00:00, 237MB/s]
+data/validation-00001-of-00003.parquet: 100% 413M/413M [00:02<00:00, 382MB/s]
+data/validation-00002-of-00003.parquet: 100% 426M/426M [00:03<00:00, 247MB/s]
+
+Generating train split: 100% 75750/75750 [00:04<00:00, 15883.46 examples/s]
+Generating validation split: 100% 5250/25250 [00:01<00:00, 16917.75 examples/s]
+
+Fetching 1 files: 100% 1/1 [00:00<00:00, 11.16it/s]
+preprocessor_config.json: 100% 160/160 [00:00<00:00, 19.8kB/s]
+config.json: 100% 504/504 [00:00<00:00, 63.4kB/s]
+
+Fetching 1 files: 100% 1/1 [00:00<00:00, 127.51it/s]
+
+Number of classes in dataset: 101
+```
+:::
+
+## Model Setup
+Next, we load the ViT model - this is where we replace the model's original classification head with the new one, that matches our dataset. todo: explain better how the new head matches our dataset, something to do with number of labels/classes aka 101 in food-101. The code below attempts to visualise this process by inspecting the configuration before and after.
+::: {.panel-tabset}
+#### Code
+```python
+# --- Part 3: Model setup ---
+print("\n--- STEP 2: Model setup ---")
+from transformers import AutoConfig
+
+# 1. Load and display the original configuration from the Hub
+print("1. Inspecting the original config from Hugging Face...")
+original_config = AutoConfig.from_pretrained(MODEL_NAME) # Downloads and loads the config.json file from the Hugging Face Hub, not the entire 1.2 GB model.
+print(f"Original num_labels from config.json: {original_config.num_labels}")
+
+# 2. Load the model, which will override the config
+print(f"\n2. Loading model and overriding num_labels to {num_labels}...")
+model = AutoModelForImageClassification.from_pretrained(
+    MODEL_NAME, 
+    num_labels=num_labels,
+    ignore_mismatched_sizes=True
+).to(DEVICE)
+
+# 3. Display the new configuration from the loaded model object
+print("\n3. Inspecting the new config in our loaded model...")
+new_config = model.config
+print(f"New num_labels in our model: {new_config.num_labels}")
+```
+
+#### Output
+```
+--- STEP 2: Model setup ---
+1. Inspecting the original config from Hugging Face...
+Original num_labels from config.json: 2
+
+2. Loading model and overriding num_labels to 101...
+model.safetensors: 100% 1.22G/1.22G [00:07<00:00, 468MB/s]
+
+Some weights of ViTForImageClassification were not initialized from the model checkpoint at google/vit-large-patch16-224-in21k and are newly initialized: ['classifier.bias', 'classifier.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+
+3. Inspecting the new config in our loaded model...
+New num_labels in our model: 101
+```
+:::
+
+As you can see, there is a warning in the output "Some weights... were not initialized from the model checkpoint... You should probably TRAIN this model on a down-stream task...". This confirms that the library (todo: transformers?) discarded the original classification head and replaced it with the new, randomly initialised head for the 101 classes in our dataset (that is untrained).
+
+::: {.callout-tip}
+## A quick note on Helper Functions for Training & Evaluation
+To keep the code/notebook clean, I've created a few helper functions for tasks like training, evaluation and running checks on sample images. I've opted to not include them in this post to keep things readable, but you can find all the helper functions in the complete notebook in GitHub (todo: add link).
+:::
+
+## Experiment 1: Linear Probing on Sample Dataset (2,000 images)
+::: {.panel-tabset}
+#### Code
+```python
+# --- Part 5: Baseline training (Linear probing on 2000 subset) ---
+print("\n--- STEP 3: Linear probe on sample dataset ---")
+
+# Linear probing: Only train the classification head, keep backbone frozen
+# This tests how well the pre-trained features work for our specific task
+
+# Freeze the backbone: Keep all pre-trained visual knowledge locked
+for param in model.vit.parameters():
+    param.requires_grad = False  # These weights won't be updated during training
+
+# Ensure the classifier head is trainable: Only this part learns new patterns
+for param in model.classifier.parameters():
+    param.requires_grad = True  # These weights will be updated during training
+
+# Setup optimizer for the classifier only
+# AdamW is the optimization algorithm that decides how to update weights
+# Only classifier parameters are passed since backbone is frozen
+optimizer_lp = AdamW(model.classifier.parameters(), lr=LEARNING_RATE_LINEAR_PROBE)
+
+# Start GPU monitoring during training
+gpu_monitor = GPUMonitor(interval=15)  # Collect stats every 15 seconds
+gpu_monitor.start_monitoring()
+
+print_gpu_stats("(Before linear probe training)")
+
+# Train for specified number of epochs (complete passes through training data)
+for epoch in range(NUM_EPOCHS_LINEAR_PROBE):
+    print(f"Linear Probe Epoch {epoch+1}/{NUM_EPOCHS_LINEAR_PROBE}")
+    # Each epoch: forward pass → loss → backward pass → weight update
+    # note use of train_subet_loader here
+    train_one_epoch(model, train_subset_loader, optimizer_lp)
+    # Report the average stats for the epoch that just finished
+    gpu_monitor.report_average_stats(f"(Epoch {epoch+1} Avg)")
+
+gpu_monitor.stop_monitoring()
+```
+
+#### Output
+```
+--- STEP 3: Linear probe on sample dataset ---
+Started GPU monitoring (collecting stats every 15s)
+GPU Stats (Before linear probe training): 1,275MB/15,360MB (8.3%) | Util: 0% | Temp: 31°C
+
+Linear Probe Epoch 1/3
+Training: 100% 63/63 [01:17<00:00,  1.03s/it]
+Average GPU Stats (Epoch 1 Avg): 1,703MB/15,360MB (11.0%) | Util: 77% | Temp: 39°C
+
+Linear Probe Epoch 2/3
+Training: 100% 63/63 [01:16<00:00,  1.03s/it]
+Average GPU Stats (Epoch 2 Avg): 1,789MB/15,360MB (11.6%) | Util: 78% | Temp: 45°C
+
+Linear Probe Epoch 3/3
+Training: 100% 63/63 [01:16<00:00,  1.03s/it]
+Average GPU Stats (Epoch 3 Avg): 1,789MB/15,360MB (11.6%) | Util: 99% | Temp: 45°C
+
+Stopped GPU monitoring
+```
+:::
+#TODO: add explainer for gpu monitoring - have purposelly omitted the code for gpu monitoring in the notebook, so we need to refer to full code in github repo
+
+### Evaluate Sample Dataset Results
+::: {.panel-tabset}
+#### Code
+```python
+# --- Part 6: Evaluate Linear probe (2000 subset) on val subset data ---
+print("\n--- STEP 4: Evaluating Linear probe on sample dataset ---")
+# note use of val_subset_loader here for subset of val data
+baseline_accuracy = evaluate_model(model, val_subset_loader)
+print(f"** Baseline Accuracy (Linear Probing (sample), sample val dataset): {baseline_accuracy['accuracy']:.4f} **")
+```
+
+#### Output
+```
+--- STEP 4: Evaluating Linear probe on sample dataset ---
+Downloading builder script: 4.20k/? [00:00<00:00, 426kB/s]
+Evaluating: 100% 16/16 [00:19<00:00,  1.08s/it]
+
+** Baseline Accuracy (Linear Probing (sample), sample val dataset): 0.7560 **
+```
+:::
+TODO: add explainer here around accuracy results...
+
+### Time Estimation for Full Dataset
+TODO: need to update this afrer re-run......
+Based on the sample results, we can estimate the full dataset training time:
+
+- Initial experiment: 2,000 images = 63 steps per epoch (~93s/epoch)
+- Full dataset: 75,750 images = 2,368 steps per epoch
+- Scale factor: 2,368/63 = 37.6x more steps
+- **Estimated time per epoch**: 93s × 37.6 ≈ 58 minutes
+- **Total estimated time**: ~3 hours for 3 epochs
+
+TODO: add a bit more detail here around why it takes so long... all images must be passed through the backbone, so the backbone has to take the raw pixels of every image (75k) and convert them into a vector/embedding. think then in the model setup step the transformers library automatically discarded the original head (which was trained for thousands of different classes) and replaced it with a brand new one for our 101 food classes. This new head is a blank slate.. its internal weights start as random numbers - it doesn't know that a certain pattern of visual features from the backbone correspond to a label. So if we don't train it, it'll just make random guesses. So even to train classification head, we must pass all images through backbone:
+
+During training (aka an epoch), for every batch of images, the following four steps occur in order:
+
+1. Feature Extraction: First, the batch of raw images is passed through the entire frozen ViT backbone. The backbone's job is to act as an expert feature extractor, converting each image's pixels into a rich numerical summary called an embedding. This embedding represents the backbone's powerful, pre-trained understanding of the image's content.
+2. Guess: The resulting embedding is then immediately passed to the randomly initialized classifier head. Since the head is untrained, it uses the embedding to make a guess about which food class the image belongs to.
+3. Check: The loss function compares the head's guess to the true label and calculates a "loss" value—a number that represents how wrong the guess was.
+4. Correct: The optimizer uses this loss value to make small adjustments, or updates, to the weights of the classifier head only. This is the learning step, teaching the head how to better map the expert features from the backbone to the correct food labels. The backbone's weights remain untouched.
+
+Then: 
+Epoch 2: Starts with the slightly-trained weights from the end of Epoch 1. Its initial "guesses" are already much better than they were at the start of the first epoch. It sees every image again, and the "check and correct" process refines the weights even further.
+
+Epoch 3: Starts with the even better weights from the end of Epoch 2 and repeats the process, making the final set of adjustments to achieve the best possible performance.
+## Experiment 2: Linear Probing on Full Dataset (75,750 images)
+::: {.panel-tabset}
+#### Code
+```python
+# --- PART 7: Baseline training (Linear probing on full dataset) ---
+print("\n--- STEP 5: Linear probing on full dataset ---")
+
+# Reload the model, to reset its weights to the original pre-trained state
+model = AutoModelForImageClassification.from_pretrained(
+    MODEL_NAME, 
+    num_labels=num_labels,
+    ignore_mismatched_sizes=True
+).to(DEVICE)
+
+# Freeze the backbone: Keep all pre-trained visual knowledge locked
+for param in model.vit.parameters():
+    param.requires_grad = False  # These weights won't be updated during training
+
+# Ensure the classifier head is trainable: Only this part learns new patterns
+for param in model.classifier.parameters():
+    param.requires_grad = True  # These weights will be updated during training
+
+# Setup optimizer for the classifier only
+# AdamW is the optimization algorithm that decides how to update weights
+# Only classifier parameters are passed since backbone is frozen
+optimizer_lp = AdamW(model.classifier.parameters(), lr=LEARNING_RATE_LINEAR_PROBE)
+
+# Start GPU monitoring during training
+gpu_monitor = GPUMonitor(interval=15)  # Collect stats every 15 seconds
+gpu_monitor.start_monitoring()
+
+print_gpu_stats("(Before linear probe training)")
+
+# Train for specified number of epochs (complete passes through training data)
+for epoch in range(NUM_EPOCHS_LINEAR_PROBE):
+    print(f"Linear Probe Epoch {epoch+1}/{NUM_EPOCHS_LINEAR_PROBE}")
+    # Each epoch: forward pass → loss → backward pass → weight update
+    # note use of train_loader here for full dataset
+    train_one_epoch(model, train_loader, optimizer_lp)
+    # Report the average stats for the epoch that just finished
+    gpu_monitor.report_average_stats(f"(Epoch {epoch+1} Avg)")
+
+gpu_monitor.stop_monitoring()
+```
+
+#### Output
+```
+--- STEP 5: Linear probing on full dataset ---
+Some weights of ViTForImageClassification were not initialized from the model checkpoint at google/vit-large-patch16-224-in21k and are newly initialized: ['classifier.bias', 'classifier.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+
+Started GPU monitoring (collecting stats every 15s)
+GPU Stats (Before linear probe training): 2,485MB/15,360MB (16.2%) | Util: 37% | Temp: 31°C
+
+Linear Probe Epoch 1/3 Training: 100% 2368/2368 [48:28<00:00,  1.07it/s]
+
+Average GPU Stats (Epoch 1 Avg): 2,938MB/15,360MB (19.1%) | Util: 81% | Temp: 45°C
+
+Linear Probe Epoch 2/3 Training: 100% 2368/2368 [48:32<00:00,  1.08it/s]
+Average GPU Stats (Epoch 2 Avg): 2,941MB/15,360MB (19.1%) | Util: 83% | Temp: 46°C
+
+Linear Probe Epoch 3/3 Training: 100% 2368/2368 [48:33<00:00,  1.08it/s]
+Average GPU Stats (Epoch 3 Avg): 2,941MB/15,360MB (19.1%) | Util: 79% | Temp: 46°C
+
+Stopped GPU monitoring
+```
+:::
+
+### Evaluate Full Dataset Results
+::: {.panel-tabset}
+#### Code
+```python
+# --- Part 8: Evaluate Linear probe on full dataset ---
+# Test the linear probing model on shuffled validation set
+test_model_on_samples(model, shuffled_val_dataset, num_samples=10, stage_name="(After full linear probing)")
+
+# Store baseline predictions for comparison later
+full_baseline_sample_results = compare_model_predictions(model, shuffled_val_dataset, num_samples=10, stage_name="(Linear Probing Full Baseline)")
+
+print("\n--- STEP 6: Evaluating Linear probe on full val dataset ---")
+# Evaluate on the full validation set for a true measure of performance
+full_baseline_accuracy = evaluate_model(model, val_loader)
+print(f"** Full Baseline Accuracy (Full dataset, full val dataset): {full_baseline_accuracy['accuracy']:.4f} **")
+```
+
+#### Output
+```
+Testing Model Performance (After full linear probing)
+==================================================
+Image  1: WRONG
+   True:      croque_madame
+   Predicted: grilled_cheese_sandwich (confidence: 0.977)
+
+Image  2: CORRECT
+   True:      pancakes
+   Predicted: pancakes (confidence: 1.000)
+
+Image  3: CORRECT
+   True:      shrimp_and_grits
+   Predicted: shrimp_and_grits (confidence: 0.928)
+
+Image  4: CORRECT
+   True:      escargots
+   Predicted: escargots (confidence: 0.487)
+
+Image  5: CORRECT
+   True:      cheese_plate
+   Predicted: cheese_plate (confidence: 0.832)
+
+Image  6: CORRECT
+   True:      paella
+   Predicted: paella (confidence: 1.000)
+
+Image  7: CORRECT
+   True:      sushi
+   Predicted: sushi (confidence: 0.994)
+
+Image  8: WRONG
+   True:      onion_rings
+   Predicted: hot_dog (confidence: 0.577)
+
+Image  9: CORRECT
+   True:      spring_rolls
+   Predicted: spring_rolls (confidence: 0.985)
+
+Image 10: CORRECT
+   True:      ceviche
+   Predicted: ceviche (confidence: 0.289)
+
+Sample Test Accuracy (After full linear probing): 0.800 (8/10)
+==================================================
+
+Model Prediction Comparison (Linear Probing Full Baseline)
+============================================================
+Image 1: croque_madame
+   Predicted: grilled_cheese_sandwich (conf: 0.977) ❌
+
+Image 2: pancakes
+   Predicted: pancakes (conf: 1.000) ✅
+
+Image 3: shrimp_and_grits
+   Predicted: shrimp_and_grits (conf: 0.928) ✅
+
+Image 4: escargots
+   Predicted: escargots (conf: 0.487) ✅
+
+Image 5: cheese_plate
+   Predicted: cheese_plate (conf: 0.832) ✅
+
+Image 6: paella
+   Predicted: paella (conf: 1.000) ✅
+
+Image 7: sushi
+   Predicted: sushi (conf: 0.994) ✅
+
+Image 8: onion_rings
+   Predicted: hot_dog (conf: 0.577) ❌
+
+Image 9: spring_rolls
+   Predicted: spring_rolls (conf: 0.985) ✅
+
+Image 10: ceviche
+   Predicted: ceviche (conf: 0.289) ✅
+
+Current Accuracy: 0.800
+============================================================
+
+--- STEP 6: Evaluating Linear probe on full val dataset ---
+Evaluating: 100% 790/790 [16:03<00:00,  1.22s/it]
+
+** Full Baseline Accuracy (Full dataset, full val dataset): 0.8570 **
+```
+:::
+
+## Final Comparison & Results
+::: {.panel-tabset}
+#### Code
+```python
+print("\n--- COMPARISON SUMMARY ---")
+print(f"Sample Linear Probe Accuracy: {baseline_accuracy['accuracy']:.4f}")
+print(f"Full Linear Probe Accuracy:   {full_baseline_accuracy['accuracy']:.4f}")
+improvement = full_baseline_accuracy['accuracy'] - baseline_accuracy['accuracy']
+print(f"Improvement:           {improvement:+.4f} ({improvement*100:+.2f}%)")
+
+if improvement > 0:
+    print("Full linear probe improved performance!")
+else:
+    print("Full linear probe did not improve performance.")
+```
+
+#### Output
+```
+--- COMPARISON SUMMARY ---
+Sample Linear Probe Accuracy: 0.7560
+Full Linear Probe Accuracy:   0.8570
+Improvement:           +0.1010 (+10.10%)
+Full linear probe improved performance!
+```
+:::
+
+## Key Takeaways
+todo: probably need updating after re-run to ensure accurate....
+
+1. **Linear probing is highly effective**: Achieved 85.82% accuracy by only training the classification head
+2. **Small-scale testing works**: Time estimates from 2K samples were remarkably accurate for full dataset
+3. **Resource efficiency**: Used only 11.6% of T4 GPU memory (1.8GB/15.4GB)
+4. **Scalable approach**: 8.82% improvement when scaling from sample to full dataset
+5. **Cost-effective baseline**: Strong results in under 3 hours on affordable hardware
+
+The pre-trained ViT features proved highly effective for food classification, demonstrating that linear probing can provide excellent baselines before investing in more complex fine-tuning approaches.

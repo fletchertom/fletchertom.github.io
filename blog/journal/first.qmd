@@ -1,7 +1,0 @@
----
-title: "Welcome to the journal section"
-author: "Tom Fletcher"
-date: "02-09-2025"
----
-
-First journal

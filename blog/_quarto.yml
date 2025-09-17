@@ -3,6 +3,7 @@ project:
 
 website:
   title: "Tom Fletcher"
+  google-analytics: "G-WR4C9Y32F6"
   navbar:
     right:
       - about.qmd
